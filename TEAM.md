@@ -1,4 +1,4 @@
-# Team: Room 7
+# Team: Room 13
 
 Your team name is your breakout room number. The repo owner types it on the
 first line, exactly as in the guide: replace `<number>` with your room number.
