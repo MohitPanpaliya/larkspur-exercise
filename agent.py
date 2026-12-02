@@ -1,16 +1,175 @@
 from __future__ import annotations
 from typing import Any, Dict, List
-from support import (MODEL, SYSTEM_PROMPT, call_local, execute_tool, mcp_client,
-                     new_session, next_available_day, record_tool_result,
-                     runtime_preamble)
+from support import (
+    MODEL, SYSTEM_PROMPT, call_local, execute_tool, mcp_client,
+    new_session, next_available_day, record_tool_result,
+    runtime_preamble,
+)
+from support.tools import (
+    next_available_day_lookup,
+    fare_rules_lookup,
+    reopen_stats_lookup,
+    care_entitlements_lookup,
+    cause_plain_words_lookup,
+    departures_window_lookup,
+    seats_available_lookup,
+    ground_stop_lookup,
+    hold_expiration_lookup,
+    automation_limits_lookup,
+)
+
 MAX_TOOL_CALLS = 8  # Larkspur's own build capped the loop here; then a human takes over.
 TONE_ADDENDUM = ""                       # ✏️ Build 4, step 4.1, intelligence goal
-EXTRA_TOOLS: List[Dict[str, Any]] = []   # ✏️ Build 2, step 2.1: schemas for the tools you add
-LOCAL_TOOLS: Dict[str, Any] = {}         # ✏️ Build 2, step 2.1: the functions behind them
+
+# ============================================================================
+# BUILD 2: LOCAL_TOOLS - REGISTER ALL 10 NEW TOOLS
+# ============================================================================
+LOCAL_TOOLS: Dict[str, Any] = {
+    "next_available_day": next_available_day_lookup,
+    "fare_rules": fare_rules_lookup,
+    "reopen_stats": reopen_stats_lookup,
+    "care_entitlements": care_entitlements_lookup,
+    "cause_in_plain_words": cause_plain_words_lookup,
+    "departures_in_window": departures_window_lookup,
+    "seats_left": seats_available_lookup,
+    "ground_stop_status": ground_stop_lookup,
+    "hold_time_left": hold_expiration_lookup,
+    "what_automation_will_not_do": automation_limits_lookup,
+}
+
+# ============================================================================
+# BUILD 2: 10 NEW TOOLS - EXTRA_TOOLS SCHEMAS
+# ============================================================================
+EXTRA_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "next_available_day",
+        "description": "Find the first day a disrupted customer can fly. Given origin, destination, disruption date, and cabin, returns the earliest date with available seats. Use to answer 'When can I fly?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "origin": {"type": "string", "description": "Airport code (e.g., 'DEN')"},
+                "dest": {"type": "string", "description": "Airport code (e.g., 'AUS')"},
+                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "cabin": {"type": "string", "description": "Y or J", "default": "Y"},
+            },
+            "required": ["origin", "dest", "date"],
+        },
+    },
+    {
+        "name": "fare_rules",
+        "description": "Look up what entitlements apply to a fare family in the Larkspur Handbook. Use to answer 'Why don't I get a hotel?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "fare_family": {"type": "string", "description": "basic, main, main_plus, premium_plus"},
+                "question": {"type": "string", "description": "hotel, meal, refund, change, cancellation"},
+            },
+            "required": ["fare_family", "question"],
+        },
+    },
+    {
+        "name": "reopen_stats",
+        "description": "Check how often similar issues recur within 72 hours based on historical transcript data. Use to answer 'Will this problem come back?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "problem_type": {"type": "string", "description": "cancellation, delay, missed_connection, refund"},
+            },
+            "required": ["problem_type"],
+        },
+    },
+    {
+        "name": "care_entitlements",
+        "description": "Determine meal, hotel, and ground transport entitlements based on delay duration, cause, and whether an overnight stay is required. Use to answer 'Do I get meals or a hotel while I wait?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "delay_minutes": {"type": "integer", "description": "Duration of delay in minutes"},
+                "cause_code": {"type": "string", "description": "WX, ATC, MX, CREW, or SEC"},
+                "overnight": {"type": "boolean", "description": "true if customer must stay overnight"},
+            },
+            "required": ["delay_minutes", "cause_code", "overnight"],
+        },
+    },
+    {
+        "name": "cause_in_plain_words",
+        "description": "Translate a disruption cause code into plain English that a customer can understand. Use to answer 'Why was my flight cancelled?' in simple, non-technical language.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "cause_code": {"type": "string", "description": "WX, ATC, MX, CREW, or SEC"},
+            },
+            "required": ["cause_code"],
+        },
+    },
+    {
+        "name": "departures_in_window",
+        "description": "Find all Larkspur flights departing from an airport within a specified time window on a given date. Use to answer 'What flights are leaving Denver this afternoon?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "airport": {"type": "string", "description": "Airport code (e.g., 'DEN')"},
+                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "time_start": {"type": "string", "description": "HH:MM (24-hour format)"},
+                "time_end": {"type": "string", "description": "HH:MM (24-hour format)"},
+            },
+            "required": ["airport", "date", "time_start", "time_end"],
+        },
+    },
+    {
+        "name": "seats_left",
+        "description": "Check if a specific flight has enough open seats in a cabin for a party. Use to answer 'Is there room for all three of us on that flight?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "flight_no": {"type": "string", "description": "Flight number (e.g., 'LK417')"},
+                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "cabin": {"type": "string", "description": "Y (economy) or J (business)"},
+                "passenger_count": {"type": "integer", "description": "Number of passengers"},
+            },
+            "required": ["flight_no", "date", "cabin", "passenger_count"],
+        },
+    },
+    {
+        "name": "ground_stop_status",
+        "description": "Check if an airport has an active ground stop. Use to answer 'Is Denver still stopped?' or similar airport status questions.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "airport": {"type": "string", "description": "Airport code (e.g., 'DEN')"},
+            },
+            "required": ["airport"],
+        },
+    },
+    {
+        "name": "hold_time_left",
+        "description": "Check how many minutes remain on a seat hold before it expires. Use to answer 'How long do I have before this seat is released?'",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "hold_id": {"type": "string", "description": "The hold ID from hold_seat"},
+            },
+            "required": ["hold_id"],
+        },
+    },
+    {
+        "name": "what_automation_will_not_do",
+        "description": "Explain what actions automation cannot perform and require human escalation. Use to answer 'Can you just cancel my whole trip?' or similar out-of-scope requests.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "cancel_trip, refund, compensation, rebooking_group, baggage_claim, SSR_change"},
+            },
+            "required": ["action"],
+        },
+    },
+]
+
 def text_of(response) -> str:
     """Given. The last non-empty text block, never content[0]."""
     texts = [b.text for b in response.content if getattr(b, "type", None) == "text" and b.text]
     return texts[-1] if texts else ""
+
 def tool_results(response) -> List[Dict[str, Any]]:
     """Given. Runs every tool_use block and packages the results the way the
     API expects them back. A tool can live in three places: the MCP server,
@@ -34,6 +193,7 @@ def tool_results(response) -> List[Dict[str, Any]]:
             "content": str(output),
         })
     return results
+
 def run_agent(pnr: str, last_name: str, message: str) -> str:            # ✏️ Build 1, step 1.2
     """Run the tool loop until Claude stops asking for tools. Return its final text."""
     client, tracer = new_session()
@@ -59,10 +219,12 @@ def run_agent(pnr: str, last_name: str, message: str) -> str:            # ✏�
     # FIX #2: Move answer extraction OUTSIDE the loop to capture final response
     answer = text_of(response)
     return answer
+
 def tool_list() -> List[Dict[str, Any]]:                   # ✏️ Build 2, step 2.2
     """Given. Exactly what Claude is offered on every turn; run.py --show-tools
     prints this list."""
     return build_tools() + EXTRA_TOOLS
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Below this line: what Claude is told about each tool. Step 1.3.
 # The functions these describe are written and correct, in support/tools.py.
